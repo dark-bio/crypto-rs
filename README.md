@@ -10,9 +10,9 @@ This repository is parameter selection and lightweight wrapper around a number o
 The library is opinionated. Parameters and primitives were selected to provide matching levels of security in a post-quantum world. APIs were designed to make the library easy to use and hard to misuse. Flexibility will always be rejected in favor of safety.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/overview-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/overview-light.png">
-  <img alt="Module overview" src="./docs/overview-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dark-bio/crypto-rs/main/docs/overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/dark-bio/crypto-rs/main/docs/overview-light.png">
+  <img alt="Module overview" src="https://raw.githubusercontent.com/dark-bio/crypto-rs/main/docs/overview-light.png">
 </picture>
 
 - Digital signatures
