@@ -24,7 +24,7 @@ jobs:
         run: cargo build --verbose
 
       - name: Install cargo-hack
-        run: cargo install cargo-hack
+        run: cargo install --locked cargo-hack
 
       - name: Build individual features
         run: cargo hack build --each-feature
@@ -59,7 +59,7 @@ jobs:
         run: cargo fetch
 
       - name: Install cargo-hack
-        run: cargo install cargo-hack
+        run: cargo install --locked cargo-hack
 
       - name: Build individual features
         run: cargo hack build --each-feature --target ${{ matrix.target }}
@@ -103,8 +103,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history and tags to find the latest release
 
-      - name: Check the public API against the published release
+      # Compare against the latest release tag reachable from the base commit.
+      # Fetching from crates.io fails for 3 days after a release due to the
+      # waiting period in .cargo/config.toml.
+      - name: Find the latest release tag
+        id: baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          tag=$(git describe --tags --abbrev=0 --match 'v*' "$BASE_SHA")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check the public API against the latest release
         uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
+          baseline-rev: ${{ steps.baseline.outputs.tag }}
           feature-group: all-features

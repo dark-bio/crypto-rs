@@ -6,7 +6,8 @@ on:
   pull_request:
     branches: [ "main" ]
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "17 19 * * *"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,11 +18,132 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # cargo audit only reads Cargo.lock, so fail if the lock file is stale
+      - name: Check that Cargo.lock matches the manifests
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
       - name: Install cargo-audit
-        run: cargo install cargo-audit
+        run: cargo install --locked cargo-audit
 
       - name: Check dependencies against the RustSec advisory database
-        run: cargo audit
+        run: |
+          # Save the audit report and exit code without aborting on advisories
+          report="$RUNNER_TEMP/audit.json"
+          status=0
+          cargo audit --json > "$report" || status=$?
+
+          # Extract unique advisory IDs and check the report against the exit
+          # code so a broken run cannot pass as a clean audit
+          if ! advisories=$(jq -ces --argjson status "$status" '
+            select(length == 1) | .[0].vulnerabilities
+            | select((.list | type) == "array" and .count == (.list | length))
+            | select(.found == (.count > 0) and $status == (if .found then 1 else 0 end))
+            | [.list[].advisory.id]
+            | select(all(.[]; test("\\ARUSTSEC-[0-9]{4}-[0-9]{4}\\z")))
+            | unique
+          ' "$report"); then
+            echo "::error::cargo audit did not produce a valid report (exit $status)"
+            exit 1
+          fi
+
+          # Annotate vulnerabilities as errors and other findings (unmaintained,
+          # unsound, yanked) as warnings, then write the IDs to advisories.json
+          jq -r '
+            def escape: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+            (.vulnerabilities.list[] |
+              "\(.advisory.id) \(.package.name) \(.package.version): \(.advisory.title)" | "::error::" + escape),
+            ((.warnings // {})[][] |
+              "\(.kind): \(.package.name) \(.package.version)" +
+              (if .advisory then " (\(.advisory.id): \(.advisory.title))" else "" end) | "::warning::" + escape)
+          ' "$report"
+          printf '%s\n' "$advisories" > advisories.json
+
+      # Upload before failing so the advisory list is still recorded on failure
+      - name: Upload advisory IDs
+        uses: actions/upload-artifact@v7
+        with:
+          name: advisories
+          path: advisories.json
+          if-no-files-found: error
+
+      - name: Fail on advisories
+        run: jq -e 'length == 0' advisories.json > /dev/null
+
+  updates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The update check only inspects Cargo.lock, so fail if it is stale
+      - name: Check that Cargo.lock matches the manifests
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: List the changes cargo update would make
+        shell: bash # enables pipefail so pipeline failures stop the step
+        run: |
+          # Older Cargo versions silently ignore the waiting period in
+          # .cargo/config.toml and would report updates that are too recent
+          version=$(cargo --version)
+          if [[ ! $version =~ ^cargo\ 1\.([0-9]+)\. ]] || (( BASH_REMATCH[1] < 100 )); then
+            echo "::error::Cargo 1.100 or later is required (found $version)"
+            exit 1
+          fi
+
+          # Preview the changes cargo update would make under the waiting period
+          plan="$RUNNER_TEMP/cargo-update"
+          cargo update --dry-run --color never 2>&1 | tee "$plan"
+
+          # Cargo prints "Updating" or "Downgrading" only when one version of a
+          # crate changes. When multiple versions change at once, Cargo prints
+          # "Removing" and "Adding" instead, so dry-run each removed version.
+          awk '$1 == "Adding" { added[$2] = 1 }
+               $1 == "Removing" { removed[$2 " " $3] = $2 }
+               END { for (pkg in removed) if (removed[pkg] in added) print pkg }' "$plan" |
+          while read -r name from; do
+            [[ $name != darkbio-* ]] || continue
+            cargo update --dry-run --color never -p "$name@${from#v}" 2>&1 | tee "$RUNNER_TEMP/package-update"
+            awk -v name="$name" -v from="$from" '$1 ~ /^(Updating|Downgrading)$/ && $2 == name && $3 == from' \
+              "$RUNNER_TEMP/package-update" >> "$plan"
+          done
+
+          # Convert each "Updating" or "Downgrading" line into an entry (Cargo
+          # downgrades yanked versions and versions within the waiting period).
+          # Skip darkbio-* crates, which are updated on release without waiting.
+          # Lines may end with a trailing note such as "(available: v2.0.0)".
+          pattern='^[[:space:]]*(Updating|Downgrading) ([^ ]+) v([^ ]+) -> v([^ ]+)( \(.*\))?$'
+          version_pattern='^[0-9][0-9A-Za-z.+_-]*$'
+          while IFS= read -r line; do
+            [[ $line =~ $pattern ]] || continue
+            name=${BASH_REMATCH[2]} from=${BASH_REMATCH[3]} to=${BASH_REMATCH[4]}
+            [[ $name != darkbio-* ]] || continue
+            if [[ ! $name =~ ^[0-9A-Za-z][0-9A-Za-z_-]{0,213}$ || ! $from =~ $version_pattern || ! $to =~ $version_pattern ]]; then
+              echo "::error::Unexpected update line from Cargo" >&2
+              exit 1
+            fi
+
+            # Look up the target version's publish time in the crates.io sparse
+            # index, where the path depends on the crate name's length and prefix
+            key=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+            case ${#key} in
+              1|2) prefix=${#key} ;;
+              3)   prefix=3/${key:0:1} ;;
+              *)   prefix=${key:0:2}/${key:2:2} ;;
+            esac
+            curl -fsSL --retry 3 "https://index.crates.io/$prefix/$key" | jq -ces --arg name "$name" --arg from "$from" --arg to "$to" '
+              map(select(.vers == $to)) | select(length == 1) | .[0].pubtime | select(fromdateiso8601)
+              | {ecosystem: "cargo", name: $name, from: $from, to: $to, published: .}
+            ' || { echo "::error::Could not read the publish time of $name $to" >&2; exit 1; }
+          done < "$plan" > "$RUNNER_TEMP/updates.jsonl"
+
+          # Sort entries by crate and drop duplicates
+          jq -s 'unique_by(.name, .from, .to)' "$RUNNER_TEMP/updates.jsonl" > updates.json
+
+      - name: Upload update list
+        uses: actions/upload-artifact@v7
+        with:
+          name: updates
+          path: updates.json
+          if-no-files-found: error
 
   licenses:
     runs-on: ubuntu-latest
