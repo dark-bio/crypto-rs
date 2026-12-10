@@ -74,9 +74,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The update check only inspects Cargo.lock, so fail if it is stale
+      # Fail if Cargo.lock is stale, and keep its packages for the dry run
       - name: Check that Cargo.lock matches the manifests
-        run: cargo metadata --locked --format-version 1 > /dev/null
+        run: cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
 
       - name: List the changes cargo update would make
         shell: bash # enables pipefail so pipeline failures stop the step
@@ -89,9 +89,13 @@ jobs:
             exit 1
           fi
 
-          # Preview the changes cargo update would make under the waiting period
+          # Update only third-party registry crates so darkbio-* stays locked.
+          # Right after a release, Cargo would reject it as too recent.
           plan="$RUNNER_TEMP/cargo-update"
-          cargo update --dry-run --color never 2>&1 | tee "$plan"
+          jq -r '
+            .packages[] | select(.source | strings | test("^(registry|sparse)\\+"))
+            | select(.name | startswith("darkbio-") | not) | "-p", "\(.name)@\(.version)"
+          ' "$RUNNER_TEMP/cargo-metadata.json" | xargs -r cargo update --dry-run --color never 2>&1 | tee "$plan"
 
           # Cargo prints "Updating" or "Downgrading" only when one version of a
           # crate changes. When multiple versions change at once, Cargo prints
