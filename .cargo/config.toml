@@ -1,2 +1,9 @@
 [target.wasm32-unknown-unknown]
 rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]
+
+# Ignore crate versions published less than 3 days ago when resolving
+# dependencies, unless Cargo.lock already pins them. This gives compromised or
+# broken releases time to be yanked. Cargo 1.100 and later enforce this setting.
+# Set CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow to override it.
+[registry]
+global-min-publish-age = "3 days"

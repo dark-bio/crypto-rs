@@ -7,12 +7,30 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # crates.io accepts OIDC tokens only from this environment, so older commits
+    # that predate the main branch check cannot publish
+    environment: crates-io
 
     permissions:
-      id-token: write # Required for OIDC token exchange
+      id-token: write # required for OIDC token exchange
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history to check the tag against main
+
+      # Reject tags on unmerged commits; only commits on main may be published
+      - name: Check that the tag is on main
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+
+      # cargo publish reads crate versions from Cargo.toml, so reject tags that
+      # do not match every publishable workspace crate
+      - name: Check that the tag matches the crate versions
+        shell: bash # enables pipefail so pipeline failures stop the step
+        run: |
+          cargo metadata --no-deps --format-version 1 | jq -e --arg tag "$GITHUB_REF_NAME" '
+            [.packages[] | select(.publish != []) | "v" + .version] | unique == [$tag]
+          '
 
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
