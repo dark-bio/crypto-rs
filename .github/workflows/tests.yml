@@ -1,17 +1,22 @@
 name: tests
 
+# Builds and tests the crates feature by feature on Linux, macOS, Windows and
+# WASM. It also checks formatting, lints, docs and API compatibility with the
+# last release.
 on:
   push:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
-    name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -36,7 +41,6 @@ jobs:
         run: cargo test --all-features
 
   wasm:
-    name: Test on WASM for ${{ matrix.target }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -82,13 +86,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: cargo fmt --all -- --check
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
   clippy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: cargo clippy --all-features --all-targets -- -D warnings
+
+      - name: Run clippy
+        run: cargo clippy --all-features --all-targets -- -D warnings
 
   docs:
     runs-on: ubuntu-latest
@@ -96,7 +104,9 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
-      - run: cargo doc --all-features --no-deps
+
+      - name: Build the docs
+        run: cargo doc --all-features --no-deps
 
   semver:
     if: github.event_name == 'pull_request'
