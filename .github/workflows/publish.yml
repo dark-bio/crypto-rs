@@ -1,8 +1,13 @@
-name: Publish to crates.io
+name: publish
 
+# Publishes the crates to crates.io, after checking that the tagged commit is
+# on main and that the tag matches the crate versions.
 on:
   push:
-    tags: [ 'v*' ]
+    tags: [ "v*" ]
+
+permissions:
+  contents: read
 
 jobs:
   publish:
@@ -12,6 +17,7 @@ jobs:
     environment: crates-io
 
     permissions:
+      contents: read
       id-token: write # required for OIDC token exchange
 
     steps:
@@ -32,9 +38,11 @@ jobs:
             [.packages[] | select(.publish != []) | "v" + .version] | unique == [$tag]
           '
 
-      - uses: rust-lang/crates-io-auth-action@v1
+      - name: Get a crates.io token
+        uses: rust-lang/crates-io-auth-action@v1
         id: auth
 
-      - run: cargo publish --workspace
+      - name: Publish the crates
+        run: cargo publish --workspace
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
