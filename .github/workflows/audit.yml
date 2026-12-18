@@ -2,7 +2,8 @@ name: audit
 
 # Checks the locked dependencies against the RustSec advisory database and
 # their licenses against the allowlist. It also lists the crate updates that
-# have been out for at least 3 days.
+# have been out for at least 3 days, including those that need a newer Rust
+# or a new requirement. Our own crates are listed at any age.
 on:
   push:
     branches: [ "main" ]
@@ -84,7 +85,7 @@ jobs:
       - name: Check that Cargo.lock matches the manifests
         run: cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
 
-      - name: List the changes cargo update would make
+      - name: List the available crate updates
         shell: bash # enables pipefail so pipeline failures stop the step
         run: |
           # Older Cargo versions silently ignore the waiting period in
@@ -94,6 +95,13 @@ jobs:
             echo "::error::Cargo 1.100 or later is required (found $version)"
             exit 1
           fi
+
+          # Take the cutoff before Cargo runs, so a release older than it has
+          # also passed Cargo's waiting period. Plan updates that need a newer
+          # Rust as well, since rust-version is raised to what they need.
+          min_age=$((3 * 86400))
+          cutoff=$(jq -n --argjson min_age "$min_age" 'now | floor - $min_age')
+          export CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=allow
 
           # Update only third-party registry crates so darkbio-* stays locked.
           # Right after a release, Cargo would reject it as too recent.
@@ -116,34 +124,90 @@ jobs:
               "$RUNNER_TEMP/package-update" >> "$plan"
           done
 
-          # Convert each "Updating" or "Downgrading" line into an entry (Cargo
-          # downgrades yanked versions and versions within the waiting period).
-          # Skip darkbio-* crates, which are updated on release without waiting.
-          # Lines may end with a trailing note such as "(available: v2.0.0)".
-          pattern='^[[:space:]]*(Updating|Downgrading) ([^ ]+) v([^ ]+) -> v([^ ]+)( \(.*\))?$'
-          version_pattern='^[0-9][0-9A-Za-z.+_-]*$'
-          while IFS= read -r line; do
-            [[ $line =~ $pattern ]] || continue
-            name=${BASH_REMATCH[2]} from=${BASH_REMATCH[3]} to=${BASH_REMATCH[4]}
-            [[ $name != darkbio-* ]] || continue
-            if [[ ! $name =~ ^[0-9A-Za-z][0-9A-Za-z_-]{0,213}$ || ! $from =~ $version_pattern || ! $to =~ $version_pattern ]]; then
-              echo "::error::Unexpected update line from Cargo" >&2
+          # Collect the locked versions to look up in the index, grouped by
+          # crate. They are the plan's changes, every darkbio-* crate, and every
+          # direct dependency, found by package ID so renamed ones count. A
+          # direct dependency from anywhere but crates.io fails the step, so a
+          # new kind of source gets a deliberate decision.
+          crates="$RUNNER_TEMP/crates"
+          jq -r --rawfile plan "$plan" '
+            .workspace_members as $members
+            | ([.resolve.nodes[] | select(.id | IN($members[])) | .dependencies[]] - $members) as $direct
+            | [.packages[]
+               | if .source == "registry+https://github.com/rust-lang/crates.io-index" then
+                   select((.name | startswith("darkbio-")) or (.id | IN($direct[])))
+                 else
+                   select(.id | IN($direct[]))
+                   | "::error::Unsupported dependency source for \(.id)\n" | halt_error(1)
+                 end
+               | {name, from: .version, latest: true}] as $checks
+
+            # Parse each "Updating" or "Downgrading" line of the plan, then merge
+            # the lookups of each crate by locked version. Cargo downgrades yanked
+            # versions and versions within the waiting period, and a line may
+            # end with a note such as "(available: v2.0.0)".
+            | [$plan | split("\n")[]
+               | capture("^\\s*(?:Updating|Downgrading) (?<name>\\S+) " +
+                         "v(?<from>\\S+) -> v(?<to>\\S+)(?: \\(.*\\))?$")
+               | select(.name | startswith("darkbio-") | not)]
+            | . + $checks | group_by(.name)[]
+            | "\(.[0].name) \(group_by(.from) | map(add) | tojson)"
+          ' "$RUNNER_TEMP/cargo-metadata.json" > "$crates"
+
+          while read -r name changes; do
+            if [[ ! $name =~ ^[0-9A-Za-z][0-9A-Za-z_-]{0,213}$ ]]; then
+              echo "::error::Unexpected crate name from Cargo" >&2
               exit 1
             fi
 
-            # Look up the target version's publish time in the crates.io sparse
-            # index, where the path depends on the crate name's length and prefix
+            # Read the crate's releases from the crates.io sparse index, where
+            # the path depends on the crate name's length and prefix
             key=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
             case ${#key} in
               1|2) prefix=${#key} ;;
               3)   prefix=3/${key:0:1} ;;
               *)   prefix=${key:0:2}/${key:2:2} ;;
             esac
-            curl -fsSL --retry 3 "https://index.crates.io/$prefix/$key" | jq -ces --arg name "$name" --arg from "$from" --arg to "$to" '
-              map(select(.vers == $to)) | select(length == 1) | .[0].pubtime | select(fromdateiso8601)
-              | {ecosystem: "cargo", name: $name, from: $from, to: $to, published: .}
-            ' || { echo "::error::Could not read the publish time of $name $to" >&2; exit 1; }
-          done < "$plan" > "$RUNNER_TEMP/updates.jsonl"
+            curl -fsSL --retry 3 "https://index.crates.io/$prefix/$key" |
+            jq -Rnc --arg name "$name" --argjson changes "$changes" \
+              --argjson cutoff "$cutoff" --argjson min_age "$min_age" '
+              # Parse a version into its numbers and whether it is stable, so a
+              # release ranks above its prereleases. Build metadata is ignored.
+              def version:
+                "(?:0|[1-9][0-9]*)" as $n
+                | "(?:\($n)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)" as $id
+                | (capture("\\A(?<core>\($n)\\.\($n)\\.\($n))(?<pre>-\($id)(?:\\.\($id))*)?" +
+                           "(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?\\z")
+                   // error("Invalid version \(.)"))
+                | (.core | split(".") | map(tonumber)) + [.pre == null];
+
+              # Validate every release in the index, then pick the newest stable
+              # one that is not yanked. Third-party releases must also predate
+              # the cutoff.
+              [inputs | fromjson
+               | {vers, pubtime, yanked, key: (.vers | version), time: (.pubtime | fromdateiso8601)}
+               | if (.time | todateiso8601) != .pubtime then error("Invalid pubtime \(.pubtime)") else . end
+              ] as $index
+              | if $index == [] then error("Empty index") else . end
+              | ($name | startswith("darkbio-")) as $own
+              | ($index | map(select(.key[3] and .yanked == false and ($own or .time <= $cutoff)))
+                 | max_by(.key)) as $latest
+
+              # List the target of the plan. For a checked version, also list the
+              # newest release when it is above where the plan leaves the version.
+              | $changes[] | .from as $from | .to as $to
+              | ($from | version) as $locked
+              | ($index | map(select(.vers == $to))) as $planned
+              | if $to and ($planned | length) != 1 then error("Expected one release for \($to)") else . end
+              | ($planned[0].key // $locked) as $base
+              | ($planned[], (select(.latest and $latest.key > $base) | $latest))
+
+              # Cargo resolves after the cutoff, so check the age against the
+              # current time
+              | if .time > now - (if $own then 0 else $min_age end) then error("Too recent: \(.vers)") else . end
+              | {ecosystem: "cargo", name: $name, from: $from, to: .vers, published: .pubtime}
+            ' || { echo "::error::Could not read updates for $name" >&2; exit 1; }
+          done < "$crates" > "$RUNNER_TEMP/updates.jsonl"
 
           # Sort entries by crate and drop duplicates
           jq -s 'unique_by(.name, .from, .to)' "$RUNNER_TEMP/updates.jsonl" > updates.json
