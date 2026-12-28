@@ -1,6 +1,6 @@
 [package]
 name = "darkbio-crypto"
-version = "0.21.7"
+version = "0.21.10"
 authors = ["Péter Szilágyi <peter@dark.bio>"]
 description = "Cryptography primitives and wrappers"
 repository = "https://github.com/dark-bio/crypto-rs"
@@ -80,7 +80,7 @@ xhpke = [
 argon2 = { version = "0.6.0", features = ["zeroize"], optional = true }
 base64 = { version = "0.23.1", optional = true }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"], optional = true }
-darkbio-crypto-cbor-derive = { version = "=0.21.7", path = "src/cbor/derive", optional = true }
+darkbio-crypto-cbor-derive = { version = "=0.21.10", path = "src/cbor/derive", optional = true }
 der = { version = "0.8.3", features = ["derive"], optional = true }
 ed25519-dalek = { version = "3.0.0", features = ["pem", "rand_core", "zeroize"], optional = true }
 getrandom = { version = "0.4.4", features = ["sys_rng", "wasm_js"], optional = true } # wasm_js also needs the getrandom_backend cfg set in .cargo/config.toml
@@ -95,7 +95,7 @@ serde = { version = "1.0.230", optional = true }
 sha2 = { version = "0.11.3", features = ["zeroize"], optional = true }
 spki = { version = "0.8.1", features = ["alloc"], optional = true }
 subtle = { version = "2.6.1", optional = true }
-thiserror = { version = "2.0.21", optional = true }
+thiserror = { version = "2.0.24", optional = true }
 web-time = { version = "1.1.0", optional = true }
 zeroize = { version = "1.9.2", optional = true }
 
